@@ -95,6 +95,7 @@ internal fun FolkZygiskPanelCoui(
             StatusSectionCoui(state, status, panel, unknown)
             if (panel != null) {
                 ModuleSectionCoui(panel)
+                ZnTargetSectionCoui(panel)
                 if (panel.actions.isNotEmpty()) {
                     ActionSectionCoui(panel.actions, state.busy) { pendingAction = it }
                 }
@@ -187,6 +188,22 @@ private fun ModuleSectionCoui(panel: PanelState) {
         }
     }
 }
+
+@Composable
+private fun ZnTargetSectionCoui(panel: PanelState) {
+    SegmentedColumn(title = stringResource(R.string.fz_zn_targets)) {
+        if (panel.znModules.isEmpty()) item {
+            InfoRowCoui(Icons.Filled.Memory, stringResource(R.string.fz_zn_targets), stringResource(R.string.fz_no_zn_targets))
+        } else for (group in panel.znModules) item(key = group.moduleTitle) {
+            SegmentedListItem(
+                headlineContent = { Text(group.moduleTitle) },
+                supportingContent = { ZnModuleSupporting(group.targets) },
+                leadingContent = { Icon(Icons.Filled.Memory, null) },
+            )
+        }
+    }
+}
+
 
 @Composable
 private fun ActionSectionCoui(

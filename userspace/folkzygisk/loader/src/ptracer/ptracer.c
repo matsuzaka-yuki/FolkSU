@@ -18,8 +18,55 @@
 
 #include "remote_csoloader.h"
 #include "folkzygisk_paths.h"
+#include "monitor.h"
 
-bool inject_on_main(int pid, const char *lib_path, uintptr_t libc_init_target, uintptr_t libc_init_got_slot, bool is_tango) {
+static uintptr_t get_libc_init_main_arg(int pid, const struct user_regs_struct *regs) {
+#if defined(__aarch64__)
+  (void)pid;
+  return (uintptr_t)regs->regs[2];
+#elif defined(__arm__)
+  (void)pid;
+  return (uintptr_t)regs->uregs[2];
+#elif defined(__x86_64__)
+  (void)pid;
+  return (uintptr_t)regs->rdx;
+#elif defined(__i386__)
+  uintptr_t val = 0;
+  if (read_proc(pid, (uintptr_t)regs->esp + 12, &val, sizeof(val)) == (ssize_t)sizeof(val)) {
+    return val;
+  }
+  return 0;
+#else
+  (void)pid;
+  (void)regs;
+  return 0;
+#endif
+}
+
+static bool set_libc_init_main_arg(int pid, struct user_regs_struct *regs, uintptr_t new_main) {
+#if defined(__aarch64__)
+  (void)pid;
+  regs->regs[2] = new_main;
+  return true;
+#elif defined(__arm__)
+  (void)pid;
+  regs->uregs[2] = new_main;
+  return true;
+#elif defined(__x86_64__)
+  (void)pid;
+  regs->rdx = new_main;
+  return true;
+#elif defined(__i386__)
+  return write_proc(pid, (uintptr_t)regs->esp + 12, &new_main, sizeof(new_main)) == (ssize_t)sizeof(new_main);
+#else
+  (void)pid;
+  (void)regs;
+  (void)new_main;
+  return false;
+#endif
+}
+
+bool inject_on_main(int pid, const char *lib_path, uintptr_t libc_init_target, uintptr_t libc_init_got_slot, int inject_flags) {
   LOGI("injecting %s to zygote %d via GOT hook", lib_path, pid);
 
   uintptr_t break_addr = (uintptr_t)((intptr_t)(-0x0F & ~1) | (intptr_t)(libc_init_target & 1));
@@ -43,6 +90,7 @@ bool inject_on_main(int pid, const char *lib_path, uintptr_t libc_init_target, u
     parse_status(status, status_str, sizeof(status_str));
 
     LOGE("expected SIGSEGV on __libc_init GOT call, got: %s", status_str);
+    ptrace_poke_uintptr(pid, libc_init_got_slot, libc_init_target);
 
     return false;
   }
@@ -50,6 +98,7 @@ bool inject_on_main(int pid, const char *lib_path, uintptr_t libc_init_target, u
   struct user_regs_struct regs = { 0 };
   if (!get_regs(pid, &regs)) {
     LOGE("Failed to get regs after GOT break");
+    ptrace_poke_uintptr(pid, libc_init_got_slot, libc_init_target);
 
     return false;
   }
@@ -70,6 +119,8 @@ bool inject_on_main(int pid, const char *lib_path, uintptr_t libc_init_target, u
   struct maps_info *map = parse_maps(pid_str);
   if (!map) {
     LOGE("Failed to parse remote maps after GOT break");
+    backup.REG_IP = (long)libc_init_target;
+    set_regs(pid, &backup);
 
     return false;
   }
@@ -79,6 +130,8 @@ bool inject_on_main(int pid, const char *lib_path, uintptr_t libc_init_target, u
     LOGE("Failed to parse local maps");
 
     free_maps(map);
+    backup.REG_IP = (long)libc_init_target;
+    set_regs(pid, &backup);
 
     return false;
   }
@@ -87,11 +140,14 @@ bool inject_on_main(int pid, const char *lib_path, uintptr_t libc_init_target, u
   uintptr_t remote_base = 0, injector_entry = 0;
   size_t remote_size = 0;
 
-  if (!remote_csoloader_load_and_resolve_entry(pid, &regs, map, local_map, lib_path, &remote_base, &remote_size, &injector_entry)) {
+  if (!remote_csoloader_load_and_resolve_entry(pid, &regs, map, local_map, lib_path, inject_flags,
+                                               &remote_base, &remote_size, &injector_entry)) {
     LOGE("Remote CSOLoader mapping failed");
 
     free_maps(local_map);
     free_maps(map);
+    backup.REG_IP = (long)libc_init_target;
+    set_regs(pid, &backup);
 
     return false;
   }
@@ -99,12 +155,15 @@ bool inject_on_main(int pid, const char *lib_path, uintptr_t libc_init_target, u
   free_maps(local_map);
   free_maps(map);
 
-  long args[3] = {
+  uintptr_t orig_main = (inject_flags & INJECT_FLAG_ZN) ? get_libc_init_main_arg(pid, &backup) : 0;
+
+  long args[4] = {
     (long)remote_base,
     (long)remote_size,
-    is_tango ? 1 : 0
+    (long)inject_flags,
+    (long)orig_main
   };
-  remote_call(pid, &regs, injector_entry, (uintptr_t)libc_return_addr, args, 3);
+  uintptr_t entry_ret = remote_call(pid, &regs, injector_entry, (uintptr_t)libc_return_addr, args, 4);
 
   bool injector_ok = false;
   #if defined(__arm__)
@@ -120,6 +179,12 @@ bool inject_on_main(int pid, const char *lib_path, uintptr_t libc_init_target, u
     set_regs(pid, &backup);
 
     return false;
+  }
+
+  if ((inject_flags & INJECT_FLAG_ZN) && orig_main != 0 && entry_ret != 0) {
+    if (!set_libc_init_main_arg(pid, &backup, entry_ret)) {
+      LOGW("Failed to redirect __libc_init main arg for pid %d", pid);
+    }
   }
 
   backup.REG_IP = (long)libc_init_target;
@@ -139,16 +204,20 @@ bool inject_on_main(int pid, const char *lib_path, uintptr_t libc_init_target, u
     return false;                             \
   }
 
-bool trace_zygote(int pid, bool tango_flag) {
+bool trace_zygote(int pid, int inject_flags) {
   LOGI("start tracing %d (tracer %d)", pid, getpid());
 
   /* INFO: Set value 0 to make compiler happy. */
   int status = 0;
 
+  bool is_zn = (inject_flags & INJECT_FLAG_ZN) != 0;
+
   struct kernel_version version = parse_kversion();
   if (version.major > 3 || (version.major == 3 && version.minor >= 8)) {
-    if (ptrace(PTRACE_SEIZE, pid, 0, PTRACE_O_EXITKILL | PTRACE_O_TRACESECCOMP) == -1) {
+    unsigned long opts = is_zn ? PTRACE_O_TRACESECCOMP : (PTRACE_O_EXITKILL | PTRACE_O_TRACESECCOMP);
+    if (ptrace(PTRACE_SEIZE, pid, 0, opts) == -1) {
       PLOGE("seize for tango");
+      if (is_zn) kill(pid, SIGCONT);
 
       return false;
     }
@@ -157,6 +226,7 @@ bool trace_zygote(int pid, bool tango_flag) {
   } else {
     if (ptrace(PTRACE_SEIZE, pid, 0, 0) == -1) {
       PLOGE("seize");
+      if (is_zn) kill(pid, SIGCONT);
 
       return false;
     }
@@ -183,8 +253,12 @@ bool trace_zygote(int pid, bool tango_flag) {
 
   if (STOPPED_WITH(SIGSTOP, PTRACE_EVENT_STOP)) {
     char *lib_path = FOLKZYGISK_ENGINE_DIR "/lib" LP_SELECT("", "64") "/libzygisk.so";
-    if (!inject_on_main(pid, lib_path, libc_init_resolved, libc_init_got_slot, tango_flag)) {
+    if (!inject_on_main(pid, lib_path, libc_init_resolved, libc_init_got_slot, inject_flags)) {
       LOGE("failed to inject");
+
+      if (inject_flags & INJECT_FLAG_ZN) {
+        ptrace(PTRACE_DETACH, pid, 0, SIGCONT);
+      }
 
       return false;
     }
